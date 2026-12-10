@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Telli ⇄ Bahnhof Aarau</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #f4f5f7; color: #1d1d1f; }
+    main { max-width: 820px; margin: 0 auto; padding: 12px; display: grid; gap: 12px;
+           grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+    .card { background: #fff; border-radius: 12px; padding: 12px 14px; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+    .full { grid-column: 1 / -1; }
+    h2 { margin: 0 0 8px; font-size: 1.05rem; }
+    table { width: 100%; border-collapse: collapse; font-size: 1rem; font-variant-numeric: tabular-nums; }
+    th { text-align: left; font-size: .8rem; font-weight: 600; color: #666; padding: 0 4px 4px; }
+    td { padding: 7px 4px; border-top: 1px solid #eee; white-space: nowrap; }
+    td:first-child { font-weight: 600; }
+    .delay { color: #c60018; font-size: .85em; margin-left: 3px; font-weight: 600; }
+    .in { color: #777; font-size: .8em; font-weight: 400; margin-left: 6px; }
+    .muted { color: #777; font-size: .85rem; }
+    .stamp { margin-top: 6px; }
+    #weather .now { display: flex; align-items: center; gap: 10px; }
+    #weather .icon { font-size: 2rem; line-height: 1; }
+    #weather .temp { font-size: 1.7rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    #weather .rain { margin-top: 4px; }
+    #weather .rain.wet { color: #1a5fb4; font-weight: 600; }
+  </style>
+</head>
+<body>
+<main>
+  <section id="weather" class="card full muted">Wetter lädt…</section>
+
+  <section class="card">
+    <h2>Telli → Bahnhof Aarau</h2>
+    <div id="out" class="muted">Lade…</div>
+  </section>
+
+  <section class="card">
+    <h2>Bahnhof Aarau → Telli</h2>
+    <div id="back" class="muted">Lade…</div>
+  </section>
+</main>
+
+<script>
+// ===================== KONFIGURATION =====================
+const TELLI   = "8590156";   // Aarau, Tellizentrum
+const BAHNHOF = "8502996";   // Aarau, Bahnhof (Bushof)
+const ROWS = 6;              // Anzahl Zeilen pro Tabelle
+const REFRESH_SEC = 30;      // Abfahrten aktualisieren
+const WEATHER = { lat: 47.3977, lon: 8.0585, refreshMin: 10, lookAheadH: 6, rainMm: 0.1 };
+// =========================================================
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+// Unix-Timestamps statt ISO-Strings (die API liefert "+0100", das Safari nicht parst)
+const hm = sec => new Date(sec * 1000).toLocaleTimeString("de-CH", { hour: "2-digit", minute: "2-digit" });
+const delayTag = d => d > 0 ? `<span class="delay">+${d}′</span>` : "";
+
+async function loadDirection(from, to, elId, labels) {
+  const el = document.getElementById(elId);
+  try {
+    // Verbindungs-API: nur direkte Busfahrten ohne Fussweg behalten
+    const url = `https://transport.opendata.ch/v1/connections?from=${from}&to=${to}&direct=1&limit=16`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    const now = Date.now() / 1000;
+
+    const conns = (data.connections || [])
+      .filter(c => (c.sections || []).length === 1 && c.sections[0].journey && !c.sections[0].walk)
+      .filter(c => c.from.departureTimestamp + (c.from.delay || 0) * 60 >= now - 30)
+      .slice(0, ROWS);
+
+    if (!conns.length) { el.innerHTML = `<span class="muted">Keine direkten Verbindungen gefunden.</span>`; return; }
+
+    const rows = conns.map(c => {
+      const dep = c.from.departureTimestamp, arr = c.to.arrivalTimestamp;
+      const mins = Math.max(0, Math.round((dep + (c.from.delay || 0) * 60 - now) / 60));
+      return `<tr>
+        <td>${hm(dep)}${delayTag(c.from.delay)}<span class="in">${mins === 0 ? "jetzt" : "in " + mins + "′"}</span></td>
+        <td>${hm(arr)}${delayTag(c.to.delay)}</td>
+      </tr>`;
+    }).join("");
+
+    el.className = "";
+    el.innerHTML = `<table>
+        <tr><th>${labels[0]}</th><th>${labels[1]}</th></tr>${rows}
+      </table>
+      <div class="muted stamp">Stand ${new Date().toLocaleTimeString("de-CH")}</div>`;
+  } catch (e) {
+    el.className = "muted";
+    el.textContent = `Fehler beim Laden (${e.message}). Neuer Versuch in ${REFRESH_SEC}s.`;
+  }
+}
+
+function refresh() {
+  loadDirection(TELLI, BAHNHOF, "out",  ["Telli ab", "Bahnhof an"]);
+  loadDirection(BAHNHOF, TELLI, "back", ["Bahnhof ab", "Telli an"]);
+}
+refresh();
+setInterval(refresh, REFRESH_SEC * 1000);
+
+// ===================== WETTER (Open-Meteo, MeteoSwiss-Modell) =====================
+const WMO = c =>
+  c === 0 ? ["☀️", "Sonnig"] : c <= 2 ? ["🌤️", "Leicht bewölkt"] : c === 3 ? ["☁️", "Bedeckt"] :
+  c <= 48 ? ["🌫️", "Nebel"] : c <= 57 ? ["🌦️", "Nieselregen"] : c <= 67 ? ["🌧️", "Regen"] :
+  c <= 77 ? ["❄️", "Schnee"] : c <= 82 ? ["🌧️", "Regenschauer"] : c <= 86 ? ["🌨️", "Schneeschauer"] :
+  ["⛈️", "Gewitter"];
+
+async function fetchWeather(withModel) {
+  const p = new URLSearchParams({
+    latitude: WEATHER.lat, longitude: WEATHER.lon,
+    current: "temperature_2m,apparent_temperature,precipitation,weather_code",
+    hourly: "precipitation", forecast_days: 2,
+    timezone: "Europe/Zurich", timeformat: "unixtime",
+  });
+  if (withModel) p.set("models", "meteoswiss_icon_seamless");
+  const res = await fetch("https://api.open-meteo.com/v1/forecast?" + p);
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const d = await res.json();
+  if (d.current?.temperature_2m == null) throw new Error("keine Daten");
+  return d;
+}
+
+async function loadWeather() {
+  const box = document.getElementById("weather");
+  try {
+    let d;
+    try { d = await fetchWeather(true); }        // MeteoSwiss ICON-CH
+    catch { d = await fetchWeather(false); }     // Fallback: Standardmodell
+    const cur = d.current;
+    const [icon, label] = WMO(cur.weather_code);
+
+    const now = Date.now() / 1000;
+    const hrs = (d.hourly?.time || []).map((t, i) => ({ t, mm: d.hourly.precipitation[i] ?? 0 }))
+      .filter(h => h.t + 3600 > now).slice(0, WEATHER.lookAheadH);
+    const raining = (cur.precipitation ?? 0) >= WEATHER.rainMm;
+    let rain;
+    if (raining) {
+      const dry = hrs.find(h => h.t > now && h.mm < WEATHER.rainMm);
+      rain = `Regnet (${cur.precipitation} mm/h) · ${dry ? "trocken ab ca. " + hm(dry.t) : "noch länger"}`;
+    } else {
+      const wet = hrs.find(h => h.mm >= WEATHER.rainMm);
+      rain = wet ? `Regen ab ca. ${hm(wet.t)} (${wet.mm} mm)`
+                 : `Kein Regen bis ${hrs.length ? hm(hrs[hrs.length - 1].t + 3600) : "–"}`;
+    }
+    const wet = raining || hrs.some(h => h.mm >= WEATHER.rainMm);
+
+    box.className = "card full";
+    box.innerHTML = `
+      <div class="now">
+        <span class="icon" title="${label}">${icon}</span>
+        <span class="temp">${Math.round(cur.temperature_2m)}°</span>
+        <span class="muted">${label}<br>gefühlt ${Math.round(cur.apparent_temperature)}°</span>
+      </div>
+      <div class="rain ${wet ? "wet" : ""}">☂︎ ${esc(rain)}</div>`;
+  } catch (e) {
+    box.className = "card full muted";
+    box.textContent = "Wetter nicht verfügbar";
+  }
+}
+loadWeather();
+setInterval(loadWeather, WEATHER.refreshMin * 60 * 1000);
+</script>
+</body>
+</html>
